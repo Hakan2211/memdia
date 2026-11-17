@@ -111,6 +111,10 @@ function TodayReflection() {
     audioBase64: string | null
     contentType: string
   } | null>(null)
+  // The in-flight preload, so Start can wait for a greeting that isn't ready yet
+  const preloadPromiseRef = useRef<Promise<
+    typeof preloadedGreetingRef.current
+  > | null>(null)
   const isPreloadingRef = useRef(false)
   const hasPreloadedOnceRef = useRef(false)
   const isAISpeakingRef = useRef(false)
@@ -589,9 +593,18 @@ function TodayReflection() {
       await recorderActions.startRecording()
       startTimer()
 
-      // Use preloaded greeting or generate fresh
-      if (preloadedGreetingRef.current) {
-        const preloaded = preloadedGreetingRef.current
+      // Use the preloaded greeting. If Start was pressed before it finished
+      // (LLM opening line + TTS take a few seconds), wait for it instead of
+      // starting without one.
+      const waitStartedAt = Date.now()
+      let preloaded = preloadedGreetingRef.current
+      if (!preloaded && preloadPromiseRef.current) {
+        preloaded = await preloadPromiseRef.current
+      }
+      // Too late if the user already spoke (the greeting is saved as turn 0)
+      // or ended the session while we waited.
+      const userSpokeMeanwhile = lastSentTimeRef.current >= waitStartedAt
+      if (preloaded && !isEndingSessionRef.current && !userSpokeMeanwhile) {
         preloadedGreetingRef.current = null
 
         if (preloaded.audioBase64) {
@@ -614,8 +627,6 @@ function TodayReflection() {
             queryClient.invalidateQueries({ queryKey: ['reflection', 'today'] })
           })
           .catch(console.error)
-      } else {
-        // Fallback: will use default greeting behavior from conversation stream
       }
     },
     onError: (error) => {
@@ -722,7 +733,7 @@ function TodayReflection() {
       hasPreloadedOnceRef.current = true
       isPreloadingRef.current = true
 
-      preGenerateReflectionGreetingFn()
+      preloadPromiseRef.current = preGenerateReflectionGreetingFn()
         .then(
           (result: {
             text: string
@@ -732,10 +743,12 @@ function TodayReflection() {
           }) => {
             preloadedGreetingRef.current = result
             isPreloadingRef.current = false
+            return result
           },
         )
         .catch(() => {
           isPreloadingRef.current = false
+          return null
         })
     }
   }, [sessionState, session])
@@ -744,6 +757,7 @@ function TodayReflection() {
   useEffect(() => {
     return () => {
       preloadedGreetingRef.current = null
+      preloadPromiseRef.current = null
       isPreloadingRef.current = false
       hasPreloadedOnceRef.current = false
     }
