@@ -24,6 +24,13 @@ export interface OpenRouterConfig {
   temperature?: number
   /** Thinking budget for reasoning models; omitted = provider default */
   reasoningEffort?: 'minimal' | 'low' | 'medium' | 'high'
+  /**
+   * Mark the first system message as a cache breakpoint. Use when the system
+   * prompt is identical across many calls (e.g. every turn of a conversation):
+   * cached input tokens cost ~10% of the normal price. Gemini needs ~1k+
+   * tokens before the breakpoint for a cache to be created.
+   */
+  cacheSystemPrompt?: boolean
 }
 
 export interface StreamCallbacks {
@@ -68,6 +75,41 @@ const DEFAULT_CONFIG: OpenRouterConfig = {
 const MOCK_OPENROUTER = process.env.MOCK_OPENROUTER === 'true'
 
 // ==========================================
+// Helpers
+// ==========================================
+
+type CacheableContent = Array<{
+  type: 'text'
+  text: string
+  cache_control?: { type: 'ephemeral' }
+}>
+
+/**
+ * Convert the first system message to content parts with a cache breakpoint
+ * (OpenRouter's `cache_control`; Gemini uses the last breakpoint in a request).
+ */
+function withCachedSystemPrompt(
+  messages: Array<ChatMessage>,
+): Array<ChatMessage | { role: 'system'; content: CacheableContent }> {
+  const index = messages.findIndex((m) => m.role === 'system')
+  if (index === -1) return messages
+  return messages.map((m, i) =>
+    i === index
+      ? {
+          role: 'system' as const,
+          content: [
+            {
+              type: 'text' as const,
+              text: m.content,
+              cache_control: { type: 'ephemeral' as const },
+            },
+          ],
+        }
+      : m,
+  )
+}
+
+// ==========================================
 // Service
 // ==========================================
 
@@ -105,7 +147,9 @@ export async function streamChatCompletion(
       },
       body: JSON.stringify({
         model: mergedConfig.model,
-        messages,
+        messages: mergedConfig.cacheSystemPrompt
+          ? withCachedSystemPrompt(messages)
+          : messages,
         max_tokens: mergedConfig.maxTokens,
         temperature: mergedConfig.temperature,
         stream: true,
@@ -124,14 +168,18 @@ export async function streamChatCompletion(
     // Process SSE stream
     const reader = response.body.getReader()
     const decoder = new TextDecoder()
+    let buffer = ''
     let fullText = ''
 
     while (true) {
       const { done, value } = await reader.read()
       if (done) break
 
-      const chunk = decoder.decode(value, { stream: true })
-      const lines = chunk.split('\n')
+      // A network read can end mid-line: keep the partial last line for the
+      // next read instead of dropping it (it may hold tokens or usage).
+      buffer += decoder.decode(value, { stream: true })
+      const lines = buffer.split('\n')
+      buffer = lines.pop() ?? ''
 
       for (const line of lines) {
         if (line.startsWith('data: ')) {
@@ -149,6 +197,15 @@ export async function streamChatCompletion(
           try {
             const parsed = JSON.parse(data)
             const token = parsed.choices?.[0]?.delta?.content
+
+            // The final chunk carries usage; log cache hits to verify caching.
+            if (parsed.usage) {
+              const cached =
+                parsed.usage.prompt_tokens_details?.cached_tokens ?? 0
+              console.log(
+                `[OpenRouter] Usage: ${parsed.usage.prompt_tokens} prompt tokens (${cached} cached), ${parsed.usage.completion_tokens} completion`,
+              )
+            }
 
             if (token) {
               fullText += token

@@ -30,6 +30,7 @@ import {
   updateMemoryAfterSession,
 } from './memory.internal'
 import { clearRecallState, indexConversation } from './recall.internal'
+import { withLock } from './user-lock'
 import type { ChatMessage } from './services/openrouter.service'
 import type {
   AIPersonality,
@@ -102,123 +103,128 @@ export const preGenerateReflectionGreetingFn = createServerFn({
       console.warn('[PreReflectionGreeting] Cleanup error:', cleanupError)
     }
 
-    // 2. Check if we already have a cached greeting for today + language
-    const existingGreeting = await prisma.dailyReflectionGreeting.findUnique({
-      where: {
-        userId_date_language: { userId, date: today, language },
-      },
-    })
-
-    // The cached audio is only reusable if it was rendered with the same voice
-    if (
-      existingGreeting &&
-      existingGreeting.audioBase64 &&
-      existingGreeting.voice === voice.key
-    ) {
-      const latency = Date.now() - startTime
-      console.log(
-        `[PreReflectionGreeting] Cache HIT (${latency}ms) - returning cached greeting in ${language}`,
-      )
-      return {
-        text: existingGreeting.text,
-        audioUrl: null,
-        audioBase64: existingGreeting.audioBase64,
-        contentType: existingGreeting.contentType,
-      }
-    }
-
-    // 3. Cache MISS - generate new reflection greeting
-    console.log(
-      '[PreReflectionGreeting] Cache MISS - generating new greeting in',
-      language,
-    )
-
-    // Voice changed since the greeting was cached: keep today's text and only
-    // re-render the audio. Otherwise pick up where they left off when we
-    // remember them, or (first conversation, memory unavailable) a random
-    // open-ended greeting.
-    const memoryGreeting = existingGreeting
-      ? null
-      : await generateOpeningLine({
-          userId,
-          language,
-          userName: context.user.name || undefined,
-        })
-    const greeting =
-      existingGreeting?.text ??
-      memoryGreeting ??
-      getRandomReflectionGreeting(language)
-    console.log(
-      `[PreReflectionGreeting] Using ${memoryGreeting ? 'memory-based' : 'static'} greeting`,
-    )
-
-    // Generate TTS for the greeting
-    let audioBase64: string | null = null
-    try {
-      const ttsResult = await generateSpeech(greeting, {
-        languageCode: toTtsLanguageCode(language),
-        voiceId: voice.elevenLabsVoice,
-        stability: voice.stability,
-        similarityBoost: voice.similarityBoost,
+    // Serialize per user + language: the page can request the greeting twice
+    // at once, and both would miss the cache and generate (LLM + TTS). The
+    // second request now waits and gets the cached greeting.
+    return withLock(`greeting:${userId}:${language}`, async () => {
+      // 2. Check if we already have a cached greeting for today + language
+      const existingGreeting = await prisma.dailyReflectionGreeting.findUnique({
+        where: {
+          userId_date_language: { userId, date: today, language },
+        },
       })
 
-      if (ttsResult.audioUrl && ttsResult.audioUrl.length > 0) {
-        const response = await fetch(ttsResult.audioUrl)
-        if (response.ok) {
-          const audioBuffer = await response.arrayBuffer()
-          audioBase64 = Buffer.from(audioBuffer).toString('base64')
+      // The cached audio is only reusable if it was rendered with the same voice
+      if (
+        existingGreeting &&
+        existingGreeting.audioBase64 &&
+        existingGreeting.voice === voice.key
+      ) {
+        const latency = Date.now() - startTime
+        console.log(
+          `[PreReflectionGreeting] Cache HIT (${latency}ms) - returning cached greeting in ${language}`,
+        )
+        return {
+          text: existingGreeting.text,
+          audioUrl: null,
+          audioBase64: existingGreeting.audioBase64,
+          contentType: existingGreeting.contentType,
         }
       }
-    } catch (error) {
-      console.error('[PreReflectionGreeting] Failed to generate TTS:', error)
-    }
 
-    // 4. Cache the greeting
-    if (audioBase64) {
-      try {
-        await prisma.dailyReflectionGreeting.upsert({
-          where: {
-            userId_date_language: { userId, date: today, language },
-          },
-          create: {
+      // 3. Cache MISS - generate new reflection greeting
+      console.log(
+        '[PreReflectionGreeting] Cache MISS - generating new greeting in',
+        language,
+      )
+
+      // Voice changed since the greeting was cached: keep today's text and only
+      // re-render the audio. Otherwise pick up where they left off when we
+      // remember them, or (first conversation, memory unavailable) a random
+      // open-ended greeting.
+      const memoryGreeting = existingGreeting
+        ? null
+        : await generateOpeningLine({
             userId,
-            date: today,
             language,
-            text: greeting,
-            audioBase64,
-            voice: voice.key,
-            contentType: 'audio/mpeg',
-          },
-          update: {
-            text: greeting,
-            audioBase64,
-            voice: voice.key,
-            contentType: 'audio/mpeg',
-          },
+            userName: context.user.name || undefined,
+          })
+      const greeting =
+        existingGreeting?.text ??
+        memoryGreeting ??
+        getRandomReflectionGreeting(language)
+      console.log(
+        `[PreReflectionGreeting] Using ${memoryGreeting ? 'memory-based' : 'static'} greeting`,
+      )
+
+      // Generate TTS for the greeting
+      let audioBase64: string | null = null
+      try {
+        const ttsResult = await generateSpeech(greeting, {
+          languageCode: toTtsLanguageCode(language),
+          voiceId: voice.elevenLabsVoice,
+          stability: voice.stability,
+          similarityBoost: voice.similarityBoost,
         })
-        console.log(
-          '[PreReflectionGreeting] Cached new greeting for today in',
-          language,
-        )
-      } catch (cacheError) {
-        console.warn(
-          '[PreReflectionGreeting] Failed to cache greeting:',
-          cacheError,
-        )
+
+        if (ttsResult.audioUrl && ttsResult.audioUrl.length > 0) {
+          const response = await fetch(ttsResult.audioUrl)
+          if (response.ok) {
+            const audioBuffer = await response.arrayBuffer()
+            audioBase64 = Buffer.from(audioBuffer).toString('base64')
+          }
+        }
+      } catch (error) {
+        console.error('[PreReflectionGreeting] Failed to generate TTS:', error)
       }
-    }
 
-    const latency = Date.now() - startTime
-    console.log(
-      `[PreReflectionGreeting] Complete (${latency}ms), language: ${language}, audio: ${audioBase64 ? 'yes' : 'no'}`,
-    )
+      // 4. Cache the greeting
+      if (audioBase64) {
+        try {
+          await prisma.dailyReflectionGreeting.upsert({
+            where: {
+              userId_date_language: { userId, date: today, language },
+            },
+            create: {
+              userId,
+              date: today,
+              language,
+              text: greeting,
+              audioBase64,
+              voice: voice.key,
+              contentType: 'audio/mpeg',
+            },
+            update: {
+              text: greeting,
+              audioBase64,
+              voice: voice.key,
+              contentType: 'audio/mpeg',
+            },
+          })
+          console.log(
+            '[PreReflectionGreeting] Cached new greeting for today in',
+            language,
+          )
+        } catch (cacheError) {
+          console.warn(
+            '[PreReflectionGreeting] Failed to cache greeting:',
+            cacheError,
+          )
+        }
+      }
 
-    return {
-      text: greeting,
-      audioUrl: null,
-      audioBase64,
-      contentType: 'audio/mpeg',
-    }
+      const latency = Date.now() - startTime
+      console.log(
+        `[PreReflectionGreeting] Complete (${latency}ms), language: ${language}, audio: ${audioBase64 ? 'yes' : 'no'}`,
+      )
+
+      return {
+        text: greeting,
+        audioUrl: null,
+        audioBase64,
+        contentType: 'audio/mpeg',
+      }
+    })
   })
 
 // ==========================================

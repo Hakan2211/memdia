@@ -311,118 +311,125 @@ export const Route = createFileRoute('/api/stream/conversation')({
 
               // Stream LLM response
               await new Promise<void>((resolve, reject) => {
-                streamChatCompletion(messages, {
-                  onToken: (token) => {
-                    accumulatedText += token
-                    rawText += token
+                streamChatCompletion(
+                  messages,
+                  {
+                    onToken: (token) => {
+                      accumulatedText += token
+                      rawText += token
 
-                    // Send text for live display, without audio tags
-                    const displayToken = displayFilter.push(token)
-                    if (displayToken) send('text', { token: displayToken })
+                      // Send text for live display, without audio tags
+                      const displayToken = displayFilter.push(token)
+                      if (displayToken) send('text', { token: displayToken })
 
-                    // Check for complete sentences
-                    const [sentences, remaining] =
-                      extractSentences(accumulatedText)
+                      // Check for complete sentences
+                      const [sentences, remaining] =
+                        extractSentences(accumulatedText)
 
-                    for (const sentence of sentences) {
-                      // Start TTS for this sentence immediately (parallel)
-                      const sentenceIndex = processedSentenceCount
-                      const promise = processSentence(sentence, sentenceIndex)
-                      audioPromises.push(promise)
-                      processedSentenceCount++
-                    }
+                      for (const sentence of sentences) {
+                        // Start TTS for this sentence immediately (parallel)
+                        const sentenceIndex = processedSentenceCount
+                        const promise = processSentence(sentence, sentenceIndex)
+                        audioPromises.push(promise)
+                        processedSentenceCount++
+                      }
 
-                    accumulatedText = remaining
-                  },
-                  onComplete: async (_completedText) => {
-                    console.log(
-                      `[SSE Stream] LLM complete, ${processedSentenceCount} sentences so far`,
-                    )
-
-                    const remainingDisplay = displayFilter.flush()
-                    if (remainingDisplay)
-                      send('text', { token: remainingDisplay })
-
-                    // Tag-free text for storage, transcript and the client
-                    const fullText = stripAudioTags(rawText)
-
-                    // Process any remaining text as final sentence
-                    if (accumulatedText.trim()) {
-                      const promise = processSentence(
-                        accumulatedText.trim(),
-                        processedSentenceCount,
+                      accumulatedText = remaining
+                    },
+                    onComplete: async (_completedText) => {
+                      console.log(
+                        `[SSE Stream] LLM complete, ${processedSentenceCount} sentences so far`,
                       )
-                      audioPromises.push(promise)
-                      processedSentenceCount++
-                    }
 
-                    // Wait for all TTS to complete
-                    await Promise.all(audioPromises)
+                      const remainingDisplay = displayFilter.flush()
+                      if (remainingDisplay)
+                        send('text', { token: remainingDisplay })
 
-                    // Save AI turn to database (with session existence check)
-                    // The session may have been ended/deleted while streaming
-                    let aiTurnId: string | null = null
-                    try {
-                      // Verify session still exists and is active before saving
-                      const sessionStillExists =
-                        await prisma.reflectionSession.findUnique({
-                          where: { id: activeSession.id },
-                          select: { id: true, status: true },
-                        })
+                      // Tag-free text for storage, transcript and the client
+                      const fullText = stripAudioTags(rawText)
 
-                      if (
-                        sessionStillExists &&
-                        sessionStillExists.status === 'active'
-                      ) {
-                        const aiTurn = await prisma.reflectionTurn.create({
-                          data: {
-                            sessionId: activeSession.id,
-                            speaker: 'ai',
-                            text: fullText,
-                            audioUrl: null,
-                            startTime: userStartTime + userTurn.duration + 0.5,
-                            duration: Math.ceil(
-                              fullText.split(' ').length / 2.5,
-                            ),
-                            order: activeSession.turns.length + 1,
-                          },
-                        })
-                        aiTurnId = aiTurn.id
-                      } else {
-                        console.log(
-                          '[SSE Stream] Session ended during stream, skipping AI turn save',
+                      // Process any remaining text as final sentence
+                      if (accumulatedText.trim()) {
+                        const promise = processSentence(
+                          accumulatedText.trim(),
+                          processedSentenceCount,
+                        )
+                        audioPromises.push(promise)
+                        processedSentenceCount++
+                      }
+
+                      // Wait for all TTS to complete
+                      await Promise.all(audioPromises)
+
+                      // Save AI turn to database (with session existence check)
+                      // The session may have been ended/deleted while streaming
+                      let aiTurnId: string | null = null
+                      try {
+                        // Verify session still exists and is active before saving
+                        const sessionStillExists =
+                          await prisma.reflectionSession.findUnique({
+                            where: { id: activeSession.id },
+                            select: { id: true, status: true },
+                          })
+
+                        if (
+                          sessionStillExists &&
+                          sessionStillExists.status === 'active'
+                        ) {
+                          const aiTurn = await prisma.reflectionTurn.create({
+                            data: {
+                              sessionId: activeSession.id,
+                              speaker: 'ai',
+                              text: fullText,
+                              audioUrl: null,
+                              startTime:
+                                userStartTime + userTurn.duration + 0.5,
+                              duration: Math.ceil(
+                                fullText.split(' ').length / 2.5,
+                              ),
+                              order: activeSession.turns.length + 1,
+                            },
+                          })
+                          aiTurnId = aiTurn.id
+                        } else {
+                          console.log(
+                            '[SSE Stream] Session ended during stream, skipping AI turn save',
+                          )
+                        }
+                      } catch (dbError) {
+                        // Session was likely deleted - log and continue gracefully
+                        console.warn(
+                          '[SSE Stream] Failed to save AI turn (session may have ended):',
+                          dbError instanceof Error
+                            ? dbError.message
+                            : 'Unknown error',
                         )
                       }
-                    } catch (dbError) {
-                      // Session was likely deleted - log and continue gracefully
-                      console.warn(
-                        '[SSE Stream] Failed to save AI turn (session may have ended):',
-                        dbError instanceof Error
-                          ? dbError.message
-                          : 'Unknown error',
+
+                      const totalLatency = Date.now() - startTime
+                      console.log(
+                        `[SSE Stream] Complete! Total: ${totalLatency}ms, Sentences: ${processedSentenceCount}`,
                       )
-                    }
 
-                    const totalLatency = Date.now() - startTime
-                    console.log(
-                      `[SSE Stream] Complete! Total: ${totalLatency}ms, Sentences: ${processedSentenceCount}`,
-                    )
+                      send('done', {
+                        fullText,
+                        totalSentences: processedSentenceCount,
+                        aiTurnId,
+                        latencyMs: totalLatency,
+                      })
 
-                    send('done', {
-                      fullText,
-                      totalSentences: processedSentenceCount,
-                      aiTurnId,
-                      latencyMs: totalLatency,
-                    })
-
-                    resolve()
+                      resolve()
+                    },
+                    onError: (error) => {
+                      console.error('[SSE Stream] LLM error:', error)
+                      send('error', { message: error.message })
+                      reject(error)
+                    },
                   },
-                  onError: (error) => {
-                    console.error('[SSE Stream] LLM error:', error)
-                    send('error', { message: error.message })
-                    reject(error)
-                  },
-                })
+                  // The system prompt (persona + memory brief) is identical on
+                  // every turn of the session, so cache it.
+                  { cacheSystemPrompt: true },
+                )
               })
             } catch (error) {
               console.error('[SSE Stream] Fatal error:', error)
