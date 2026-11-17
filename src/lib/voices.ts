@@ -99,7 +99,7 @@ const GERMAN_VOICE_SETTINGS = { stability: 0.5, similarityBoost: 0.6 }
  * multilingual set. Voice Library ids work through fal (verified 2026-11-10).
  */
 export const NATIVE_VOICES: Partial<Record<Language, Array<VoiceOption>>> = {
-  // German: 9 female voices, hand-picked from the ElevenLabs Voice Library
+  // German: 9 female + 7 male voices, hand-picked from the ElevenLabs Voice Library
   de: [
     germanVoice('de-lena', 'hcbJLSPyFeHgRNBG3yl1', 'Lena'),
     germanVoice('de-clara', 'baebHbhnJ9ASPPp11oEY', 'Clara'),
@@ -110,6 +110,13 @@ export const NATIVE_VOICES: Partial<Record<Language, Array<VoiceOption>>> = {
     germanVoice('de-johanna', 'MiVAi0PlB7YlXfCDRCkq', 'Johanna'),
     germanVoice('de-greta', 'nGISSznGHAgSTKaMXEPO', 'Greta'),
     germanVoice('de-paula', 'ogdlaxy0T9rCSVdH0VJM', 'Paula'),
+    germanVoice('de-lukas', 'z1EhmmPwF0ENGYE8dBE6', 'Lukas', 'male'),
+    germanVoice('de-felix', 'l3wF4hDUcjT7hT0uB4mm', 'Felix', 'male'),
+    germanVoice('de-jonas', 'GZckiELWRyqX481UWTDl', 'Jonas', 'male'),
+    germanVoice('de-moritz', 'fmj9wTxZg3ta4xR75kgB', 'Moritz', 'male'),
+    germanVoice('de-jakob', 'vmVmHDKBkkCgbLVIOJRb', 'Jakob', 'male'),
+    germanVoice('de-leon', 'GpMEuRGYD0oLjmn4ptQZ', 'Leon', 'male'),
+    germanVoice('de-elias', 'FTNCalFNG5bRnkkaP5Ug', 'Elias', 'male'),
   ],
 }
 
@@ -117,12 +124,13 @@ function germanVoice(
   key: string,
   elevenLabsVoice: string,
   name: string,
+  gender: VoiceGender = 'female',
 ): VoiceOption {
   return {
     key,
     elevenLabsVoice,
     name,
-    gender: 'female',
+    gender,
     ...GERMAN_VOICE_SETTINGS,
   }
 }
