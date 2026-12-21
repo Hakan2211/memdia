@@ -30,6 +30,12 @@ export interface DeepgramSTTActions {
   connect: () => Promise<void>
   /** Stop the STT connection */
   disconnect: () => void
+  /**
+   * Close the connection gracefully: Deepgram transcribes the audio it already
+   * received (delivered through onFinalTranscript) before this resolves.
+   * Resolves with any interim text that never became final, or ''.
+   */
+  finish: () => Promise<string>
   /** Send audio data to Deepgram */
   sendAudio: (audioData: ArrayBuffer) => void
   /** Send KeepAlive message to prevent timeout (use during AI speech) */
@@ -79,6 +85,9 @@ export interface UseDeepgramSTTOptions {
 // Deepgram WebSocket URL
 const DEEPGRAM_WS_URL = 'wss://api.deepgram.com/v1/listen'
 
+// How long finish() waits for Deepgram to return the last results
+const FINISH_TIMEOUT_MS = 2500
+
 export function useDeepgramSTT(
   options: UseDeepgramSTTOptions = {},
 ): [DeepgramSTTState, DeepgramSTTActions] {
@@ -107,6 +116,8 @@ export function useDeepgramSTT(
 
   const wsRef = useRef<WebSocket | null>(null)
   const apiKeyRef = useRef<string | null>(null)
+  // Latest interim text not yet covered by a final result
+  const interimRef = useRef<string>('')
   const keepaliveIntervalRef = useRef<NodeJS.Timeout | null>(null)
   // Timer for delayed keepalive stop - gives Deepgram time to transition after AI stops speaking
   const keepaliveStopTimerRef = useRef<NodeJS.Timeout | null>(null)
@@ -159,6 +170,12 @@ export function useDeepgramSTT(
             const transcript = channel.transcript || ''
             const isFinal = data.is_final || false
             const speechFinal = data.speech_final || false
+
+            if (isFinal) {
+              interimRef.current = ''
+            } else if (transcript) {
+              interimRef.current = transcript
+            }
 
             // Track consecutive empty is_final results to detect degraded state
             if (isFinal && !transcript) {
@@ -319,6 +336,7 @@ export function useDeepgramSTT(
           console.log('[Deepgram] WebSocket connected!')
           // Reset degraded state on new connection
           emptyTranscriptCountRef.current = 0
+          interimRef.current = ''
           setState((prev) => ({
             ...prev,
             isConnected: true,
@@ -395,6 +413,30 @@ export function useDeepgramSTT(
       isDegraded: false,
     }))
   }, [])
+
+  // Close gracefully, waiting for the results of audio already sent
+  const finish = useCallback(async () => {
+    const ws = wsRef.current
+    if (ws?.readyState === WebSocket.OPEN) {
+      await new Promise<void>((resolve) => {
+        const timeout = setTimeout(() => {
+          console.warn('[Deepgram] Timed out waiting for the last results')
+          resolve()
+        }, FINISH_TIMEOUT_MS)
+        ws.addEventListener('close', () => {
+          clearTimeout(timeout)
+          resolve()
+        })
+        // Deepgram flushes the remaining results, then closes the socket
+        ws.send(JSON.stringify({ type: 'CloseStream' }))
+      })
+    }
+
+    const leftover = interimRef.current
+    interimRef.current = ''
+    disconnect()
+    return leftover
+  }, [disconnect])
 
   // Send audio data to Deepgram
   const sendAudio = useCallback((audioData: ArrayBuffer) => {
@@ -510,6 +552,7 @@ export function useDeepgramSTT(
     {
       connect,
       disconnect,
+      finish,
       sendAudio,
       sendKeepalive,
       startKeepalive,

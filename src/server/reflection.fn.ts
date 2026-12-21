@@ -41,6 +41,8 @@ const sessionIdSchema = z.object({ sessionId: z.string() })
 const endSessionSchema = z.object({
   sessionId: z.string(),
   totalUserSpeakingTime: z.number().optional(),
+  // What the user said after their last sent message
+  finalUserText: z.string().optional(),
 })
 const dateSchema = z.object({ date: z.string() })
 const monthSchema = z.object({ year: z.number(), month: z.number() })
@@ -302,6 +304,7 @@ export const endReflectionFn = createServerFn({ method: 'POST' })
         id: data.sessionId,
         userId: context.user.id,
       },
+      include: { turns: { orderBy: { order: 'desc' }, take: 1 } },
     })
 
     if (!session) {
@@ -311,6 +314,27 @@ export const endReflectionFn = createServerFn({ method: 'POST' })
     if (session.status === 'completed') {
       throw new Error('Reflection is already completed')
     }
+
+    // Save the user's last words as a turn. Skipped if the session was already
+    // ended, so a retried request doesn't add them twice.
+    const finalUserText = data.finalUserText?.trim()
+    const lastTurn = session.turns.at(0)
+    const finalTurn =
+      finalUserText && session.status !== 'processing'
+        ? {
+            speaker: 'user',
+            text: finalUserText,
+            startTime: lastTurn
+              ? lastTurn.startTime + lastTurn.duration + 0.5
+              : 0,
+            duration: Math.ceil(finalUserText.split(' ').length / 2.5),
+            // After an unanswered user turn, leave a slot for the AI reply
+            // that may still be streaming (see api/stream/conversation.ts)
+            order: lastTurn
+              ? lastTurn.order + (lastTurn.speaker === 'user' ? 2 : 1)
+              : 0,
+          }
+        : null
 
     // Update session to processing status with duration atomically
     const updated = await prisma.reflectionSession.update({
@@ -322,6 +346,7 @@ export const endReflectionFn = createServerFn({ method: 'POST' })
         ...(data.totalUserSpeakingTime !== undefined && {
           totalUserSpeakingTime: data.totalUserSpeakingTime,
         }),
+        ...(finalTurn && { turns: { create: finalTurn } }),
       },
     })
 

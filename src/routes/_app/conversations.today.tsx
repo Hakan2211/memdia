@@ -189,6 +189,9 @@ function TodayReflection() {
     },
     onSpeechEnd: () => {
       console.log('[STT] Speech ended (UtteranceEnd)')
+      // While ending, the remaining transcript is saved with the session
+      // instead of being sent for an AI reply
+      if (isEndingSessionRef.current) return
       // Send accumulated transcript to AI
       if (pendingTranscriptRef.current.trim() && sessionRef.current) {
         const transcript = pendingTranscriptRef.current.trim()
@@ -643,16 +646,27 @@ function TodayReflection() {
   // End session mutation
   const endMutation = useMutation({
     mutationFn: async (sessionId: string) => {
+      // Collect what the user said since their last sent message: let
+      // Deepgram finish transcribing it before the connection closes
+      recorderActions.stopRecording()
+      const leftover = await sttActions.finish()
+      if (leftover) {
+        pendingTranscriptRef.current +=
+          (pendingTranscriptRef.current ? ' ' : '') + leftover
+      }
+
       // Save duration atomically with status change to prevent data loss
       return endReflectionFn({
         data: {
           sessionId,
           totalUserSpeakingTime:
             elapsedTimeRef.current > 0 ? elapsedTimeRef.current : elapsedTime,
+          finalUserText: pendingTranscriptRef.current.trim() || undefined,
         },
       })
     },
     onSuccess: (updatedSession) => {
+      pendingTranscriptRef.current = ''
       recorderActions.stopRecording()
       sttActions.disconnect()
       vadActions.pause()
@@ -821,12 +835,12 @@ function TodayReflection() {
       hardCutoffTimerRef.current = null
     }
 
-    // Stop all audio/recording immediately
+    // Stop all audio/recording immediately. Deepgram stays connected: the end
+    // mutation still needs the transcript of the last words.
     streamingAudioActions.stop()
     audioActions.stop()
     conversationStreamActions.cancel()
     recorderActions.stopRecording()
-    sttActions.disconnect()
     vadActions.pause()
 
     setIsAutoEnding(true)
@@ -845,7 +859,6 @@ function TodayReflection() {
     audioActions,
     conversationStreamActions,
     recorderActions,
-    sttActions,
     vadActions,
     stopTimer,
   ])
@@ -980,6 +993,7 @@ function TodayReflection() {
     if (elapsedTime < MIN_SESSION_DURATION) {
       recorderActions.stopRecording()
       sttActions.disconnect()
+      pendingTranscriptRef.current = ''
       vadActions.pause()
       audioActions.stop()
       streamingAudioActions.stop()

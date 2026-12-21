@@ -314,6 +314,13 @@ export function useAudioRecorder(
       animationFrameRef.current = null
     }
 
+    // Hand over audio still waiting for the next chunk interval, so the last
+    // word isn't cut off
+    for (const chunk of pcmBufferRef.current) {
+      callbacksRef.current.onPCMData?.(chunk.buffer as ArrayBuffer)
+    }
+    pcmBufferRef.current = []
+
     // Disconnect and cleanup processor
     if (processorRef.current) {
       processorRef.current.disconnect()
@@ -334,7 +341,6 @@ export function useAudioRecorder(
 
     analyserRef.current = null
     isSpeakingRef.current = false
-    pcmBufferRef.current = []
 
     if (silenceTimeoutRef.current) {
       clearTimeout(silenceTimeoutRef.current)

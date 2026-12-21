@@ -228,6 +228,7 @@ export const Route = createFileRoute('/api/stream/conversation')({
 
               let accumulatedText = ''
               let processedSentenceCount = 0
+              let audioSent = false
               // Raw LLM output, may contain audio tags like [softly]
               let rawText = ''
               // Strips audio tags from live-displayed tokens
@@ -275,6 +276,7 @@ export const Route = createFileRoute('/api/stream/conversation')({
                     }
 
                     if (chunk.type === 'audio_chunk') {
+                      audioSent = true
                       send('audio', {
                         sentenceIndex: index,
                         audioBase64: chunk.audioBase64,
@@ -358,14 +360,12 @@ export const Route = createFileRoute('/api/stream/conversation')({
                         processedSentenceCount++
                       }
 
-                      // Wait for all TTS to complete
-                      await Promise.all(audioPromises)
-
-                      // Save AI turn to database (with session existence check)
-                      // The session may have been ended/deleted while streaming
+                      // Save the AI turn now, not after TTS: audio is already
+                      // playing, and the session may end before TTS is done.
+                      // If it ended before the text was complete, still save
+                      // a reply the user has (partly) heard.
                       let aiTurnId: string | null = null
                       try {
-                        // Verify session still exists and is active before saving
                         const sessionStillExists =
                           await prisma.reflectionSession.findUnique({
                             where: { id: activeSession.id },
@@ -374,7 +374,7 @@ export const Route = createFileRoute('/api/stream/conversation')({
 
                         if (
                           sessionStillExists &&
-                          sessionStillExists.status === 'active'
+                          (sessionStillExists.status === 'active' || audioSent)
                         ) {
                           const aiTurn = await prisma.reflectionTurn.create({
                             data: {
@@ -393,7 +393,7 @@ export const Route = createFileRoute('/api/stream/conversation')({
                           aiTurnId = aiTurn.id
                         } else {
                           console.log(
-                            '[SSE Stream] Session ended during stream, skipping AI turn save',
+                            '[SSE Stream] Session ended before the reply was heard, skipping AI turn save',
                           )
                         }
                       } catch (dbError) {
@@ -405,6 +405,9 @@ export const Route = createFileRoute('/api/stream/conversation')({
                             : 'Unknown error',
                         )
                       }
+
+                      // Wait for all TTS to complete
+                      await Promise.all(audioPromises)
 
                       const totalLatency = Date.now() - startTime
                       console.log(
