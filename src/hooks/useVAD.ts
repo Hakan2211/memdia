@@ -16,6 +16,8 @@ export interface UseVADOptions {
   onSpeechStart?: () => void
   /** Called when speech ends with the audio data */
   onSpeechEnd?: (audio: Float32Array, duration: number) => void
+  /** Called instead of onSpeechEnd when the detected speech was too short */
+  onMisfire?: () => void
   /** Whether VAD should be active */
   enabled?: boolean
   /** Positive speech threshold (0-1, higher = less sensitive) */
@@ -152,6 +154,7 @@ export function useVAD(options: UseVADOptions = {}): [VADState, VADActions] {
   const {
     onSpeechStart,
     onSpeechEnd,
+    onMisfire,
     enabled = true,
     // Tuned for conversational speech - not too sensitive
     positiveSpeechThreshold = 0.7,
@@ -170,13 +173,15 @@ export function useVAD(options: UseVADOptions = {}): [VADState, VADActions] {
   // Use refs for callbacks to avoid stale closures
   const onSpeechStartRef = useRef(onSpeechStart)
   const onSpeechEndRef = useRef(onSpeechEnd)
+  const onMisfireRef = useRef(onMisfire)
   const enabledRef = useRef(enabled)
 
   useEffect(() => {
     onSpeechStartRef.current = onSpeechStart
     onSpeechEndRef.current = onSpeechEnd
+    onMisfireRef.current = onMisfire
     enabledRef.current = enabled
-  }, [onSpeechStart, onSpeechEnd, enabled])
+  }, [onSpeechStart, onSpeechEnd, onMisfire, enabled])
 
   // Track speech start time to calculate duration
   const speechStartTimeRef = useRef<number>(0)
@@ -229,6 +234,7 @@ export function useVAD(options: UseVADOptions = {}): [VADState, VADActions] {
           onVADMisfire: () => {
             console.log('[VAD] Misfire (very short speech)')
             setIsSpeaking(false)
+            onMisfireRef.current?.()
           },
         } as any)
 

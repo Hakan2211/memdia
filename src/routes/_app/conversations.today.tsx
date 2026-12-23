@@ -61,6 +61,13 @@ import type {
 const USE_SSE_STREAMING = true
 const USE_VAD = true
 
+// Mic audio kept while the AI speaks (~1s of 250ms chunks). Sent when the user
+// interrupts, because detecting the interruption takes a moment.
+const PREROLL_CHUNKS = 4
+// How long a reply held back while the user talks waits for a new message to
+// replace it, after they stop, before it is played after all
+const HELD_REPLY_DELAY_MS = 2000
+
 // Minimum session duration in seconds (sessions shorter than this are discarded)
 const MIN_SESSION_DURATION = REFLECTION_CONFIG.MIN_DURATION_SECONDS
 
@@ -130,6 +137,13 @@ function TodayReflection() {
   const audioChunksRef = useRef<Array<Int16Array>>([])
   // Recovery timeout ref
   const speechTimeoutRef = useRef<NodeJS.Timeout | null>(null)
+  // Whether the VAD currently hears the user
+  const isUserSpeakingRef = useRef(false)
+  // AI reply audio that arrived while the user was talking
+  const heldReplyRef = useRef<Array<{ audio: string; contentType: string }>>([])
+  const heldReplyTimerRef = useRef<NodeJS.Timeout | null>(null)
+  // Most recent mic audio not sent to Deepgram because the AI was speaking
+  const prerollRef = useRef<Array<ArrayBuffer>>([])
   // Track when user started speaking (for stuck state detection)
   const userSpeakingStartRef = useRef<number | null>(null)
   const resetButtonTimerRef = useRef<NodeJS.Timeout | null>(null)
@@ -189,9 +203,12 @@ function TodayReflection() {
     },
     onSpeechEnd: () => {
       console.log('[STT] Speech ended (UtteranceEnd)')
-      // While ending, the remaining transcript is saved with the session
+      // Once time is up, the remaining transcript is saved with the session
       // instead of being sent for an AI reply
-      if (isEndingSessionRef.current) return
+      if (isEndingSessionRef.current || sessionEndPendingRef.current) {
+        setCurrentSpeaker(null)
+        return
+      }
       // Send accumulated transcript to AI
       if (pendingTranscriptRef.current.trim() && sessionRef.current) {
         const transcript = pendingTranscriptRef.current.trim()
@@ -212,7 +229,45 @@ function TodayReflection() {
     },
   })
 
-  // VAD for barge-in detection only (when AI is speaking)
+  // The user keeps the floor: a reply that arrives while they are talking is
+  // held back. Playing it would mute their microphone mid-sentence. Their next
+  // message replaces it; if none follows (noise, a cough), it is played.
+  const dropHeldReply = () => {
+    if (heldReplyTimerRef.current) clearTimeout(heldReplyTimerRef.current)
+    heldReplyTimerRef.current = null
+    heldReplyRef.current = []
+  }
+
+  const handleUserStoppedSpeaking = () => {
+    isUserSpeakingRef.current = false
+    if (heldReplyTimerRef.current) clearTimeout(heldReplyTimerRef.current)
+    heldReplyTimerRef.current = setTimeout(() => {
+      heldReplyTimerRef.current = null
+      if (
+        isUserSpeakingRef.current ||
+        isEndingSessionRef.current ||
+        sessionEndPendingRef.current
+      ) {
+        return
+      }
+      const held = heldReplyRef.current
+      heldReplyRef.current = []
+      // Already transcribed but not sent yet: answer that instead of playing
+      // the outdated reply
+      const transcript = pendingTranscriptRef.current.trim()
+      if (held.length > 0 && transcript) {
+        pendingTranscriptRef.current = ''
+        setLiveTranscript('')
+        handleUserSpeechEnd(transcript)
+        return
+      }
+      for (const { audio, contentType } of held) {
+        streamingAudioActions.queueAudioChunk(audio, contentType)
+      }
+    }, HELD_REPLY_DELAY_MS)
+  }
+
+  // VAD to know when the user talks (barge-in, holding back replies)
   const [vadState, vadActions] = useVAD({
     enabled: USE_VAD && sessionState === 'recording',
     positiveSpeechThreshold: 0.8,
@@ -222,6 +277,7 @@ function TodayReflection() {
         '[VAD] Speech detected, isAISpeaking:',
         isAISpeakingRef.current,
       )
+      isUserSpeakingRef.current = true
       // Only trigger barge-in when AI is speaking
       if (isAISpeakingRef.current) {
         console.log('[VAD] BARGE-IN triggered!')
@@ -230,12 +286,14 @@ function TodayReflection() {
     },
     onSpeechEnd: () => {
       console.log('[VAD] Speech ended')
+      handleUserStoppedSpeaking()
       // Reset currentSpeaker when VAD detects speech end
       // This prevents the "stuck green" state when Deepgram's UtteranceEnd is delayed
       if (!isAISpeakingRef.current) {
         setCurrentSpeaker(null)
       }
     },
+    onMisfire: handleUserStoppedSpeaking,
   })
 
   // Audio recorder for capturing and streaming PCM to Deepgram
@@ -251,8 +309,15 @@ function TodayReflection() {
     },
     onPCMData: (pcmData: ArrayBuffer) => {
       // Send audio to Deepgram for transcription
-      if (sttState.isConnected && useVoiceInput && !isAISpeakingRef.current) {
-        sttActions.sendAudio(pcmData)
+      if (sttState.isConnected && useVoiceInput) {
+        if (isAISpeakingRef.current) {
+          prerollRef.current.push(pcmData)
+          if (prerollRef.current.length > PREROLL_CHUNKS) {
+            prerollRef.current.shift()
+          }
+        } else {
+          sttActions.sendAudio(pcmData)
+        }
       }
       // Accumulate audio chunks when user is speaking
       if (!isAISpeakingRef.current) {
@@ -374,7 +439,6 @@ function TodayReflection() {
 
     // Reset all UI state
     setCurrentSpeaker(null)
-    pendingTranscriptRef.current = ''
     setLiveTranscript('')
     setShowResetButton(false)
     userSpeakingStartRef.current = null
@@ -385,9 +449,15 @@ function TodayReflection() {
 
     console.log('[Recovery] Pausing VAD...')
     vadActions.pause()
+    isUserSpeakingRef.current = false
 
     console.log('[Recovery] Disconnecting Deepgram...')
-    sttActions.disconnect()
+    // Keep what was already said: it is sent with the user's next words
+    const leftover = await sttActions.finish()
+    if (leftover) {
+      pendingTranscriptRef.current +=
+        (pendingTranscriptRef.current ? ' ' : '') + leftover
+    }
 
     // Wait for cleanup to complete
     await new Promise((resolve) => setTimeout(resolve, 500))
@@ -402,7 +472,7 @@ function TodayReflection() {
     console.log('[Recovery] Restarting audio recorder...')
     await recorderActions.startRecording()
 
-    // VAD will auto-resume since enabled=true when sessionState='recording'
+    vadActions.start()
     console.log('[Recovery] Audio system restart complete')
 
     toast.info('Speech recognition reset', {
@@ -420,6 +490,12 @@ function TodayReflection() {
       setCurrentSpeaker('ai')
       // Start keepalive to prevent Deepgram timeout during AI speech
       sttActions.startKeepalive()
+      prerollRef.current = []
+      // The user started talking just before playback did: the VAD won't report
+      // a new speech start, so interrupt here
+      if (isUserSpeakingRef.current) {
+        setTimeout(() => triggerBargeInRef.current?.(), 0)
+      }
     },
     onEnd: () => {
       console.log('[Audio] AI finished speaking')
@@ -429,7 +505,9 @@ function TodayReflection() {
       // Stop keepalive - resume normal audio streaming
       sttActions.stopKeepalive()
 
-      if (sessionEndPendingRef.current) {
+      // If the user is talking over the AI, the timer ends the session once
+      // they have finished
+      if (sessionEndPendingRef.current && !isUserSpeakingRef.current) {
         sessionEndPendingRef.current = false
         setTimeout(() => handleEndSession(), 100)
       }
@@ -458,6 +536,13 @@ function TodayReflection() {
       onText: () => {},
       onAudio: (audioBase64, audioUrl, contentType) => {
         if (USE_SSE_STREAMING && audioBase64) {
+          if (
+            heldReplyRef.current.length > 0 ||
+            (isUserSpeakingRef.current && !isAISpeakingRef.current)
+          ) {
+            heldReplyRef.current.push({ audio: audioBase64, contentType })
+            return
+          }
           streamingAudioActions.queueAudioChunk(audioBase64, contentType)
         } else if (audioUrl) {
           audioQueueRef.current.push(audioUrl)
@@ -793,8 +878,13 @@ function TodayReflection() {
 
     isAISpeakingRef.current = false
     setIsAISpeaking(false)
+
+    // The user's first words, spoken before the interruption was detected
+    for (const pcm of prerollRef.current) sttActions.sendAudio(pcm)
+    prerollRef.current = []
   }, [
     session?.id,
+    sttActions,
     streamingAudioActions,
     audioActions,
     conversationStreamActions,
@@ -888,11 +978,15 @@ function TodayReflection() {
         }
 
         if (currentSession && newTime >= currentSession.maxDuration) {
-          if (isAISpeakingRef.current) {
+          // Let whoever is talking finish (up to the hard cutoff). This runs
+          // every second, so it ends as soon as both are quiet.
+          if (isAISpeakingRef.current || isUserSpeakingRef.current) {
             if (!sessionEndPendingRef.current) {
               sessionEndPendingRef.current = true
               toast.info('Session time reached', {
-                description: 'Waiting for AI to finish speaking...',
+                description: isAISpeakingRef.current
+                  ? 'Waiting for AI to finish speaking...'
+                  : 'Finish your thought, then it will be saved.',
                 duration: 3000,
               })
 
@@ -925,6 +1019,7 @@ function TodayReflection() {
       if (speechTimeoutRef.current) {
         clearTimeout(speechTimeoutRef.current)
       }
+      dropHeldReply()
       recorderActions.stopRecording()
       sttActions.disconnect()
       vadActions.pause()
@@ -952,6 +1047,7 @@ function TodayReflection() {
       lastSentMessageRef.current = trimmedTranscript
       lastSentTimeRef.current = now
       setCurrentSpeaker(null)
+      dropHeldReply()
 
       if (USE_SSE_STREAMING) {
         conversationStreamActions.sendMessage(session.id, trimmedTranscript)
