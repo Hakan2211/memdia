@@ -69,7 +69,10 @@ function MemoriesLayout() {
   }
 
   return (
-    <div className="flex h-[calc(100vh-4rem)] -m-6">
+    // Fill the app <main> exactly (100% + its padding, cancelled by the negative
+    // margin). Not 100vh: on phones that is taller than the visible area, which
+    // pushed the end of the page off-screen.
+    <div className="flex -m-6 h-[calc(100%+3rem)] md:-m-8 md:h-[calc(100%+4rem)]">
       {/* Sidebar */}
       <aside className="hidden w-80 shrink-0 border-r bg-muted/20 md:flex md:flex-col">
         {/* Calendar */}
