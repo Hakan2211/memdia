@@ -88,6 +88,19 @@ const DEEPGRAM_WS_URL = 'wss://api.deepgram.com/v1/listen'
 // How long finish() waits for Deepgram to return the last results
 const FINISH_TIMEOUT_MS = 2500
 
+// After an unexpected disconnect: retry delay (doubles up to the maximum)
+const RECONNECT_DELAY_MS = 500
+const RECONNECT_MAX_DELAY_MS = 5000
+// 16kHz 16-bit mono
+const BYTES_PER_SECOND = 32000
+// Audio kept while reconnecting, sent once connected again
+const MAX_BUFFERED_BYTES = 60 * BYTES_PER_SECOND
+// This much audio stuck in the socket means the network is gone, long before
+// the browser reports the socket as closed (e.g. switching Wi-Fi -> mobile)
+const STALLED_BYTES = 5 * BYTES_PER_SECOND
+// Deepgram closes the connection after ~10s without audio or KeepAlive
+const IDLE_KEEPALIVE_MS = 4000
+
 export function useDeepgramSTT(
   options: UseDeepgramSTTOptions = {},
 ): [DeepgramSTTState, DeepgramSTTActions] {
@@ -116,6 +129,19 @@ export function useDeepgramSTT(
 
   const wsRef = useRef<WebSocket | null>(null)
   const apiKeyRef = useRef<string | null>(null)
+  // Whether the connection should be up: reconnect if it drops
+  const wantConnectedRef = useRef(false)
+  const reconnectTimerRef = useRef<NodeJS.Timeout | null>(null)
+  const reconnectAttemptsRef = useRef(0)
+  const connectRef = useRef<(() => Promise<void>) | null>(null)
+  // Audio recorded while disconnected
+  const bufferedAudioRef = useRef<Array<ArrayBuffer>>([])
+  // The most recently sent audio, to resend what a stalled socket never sent
+  const recentAudioRef = useRef<Array<ArrayBuffer>>([])
+  const lastAudioAtRef = useRef(0)
+  // Buffered audio sent in one go after reconnecting: may take a while to get
+  // through, which doesn't mean the socket is stalled
+  const backlogBytesRef = useRef(0)
   // Latest interim text not yet covered by a final result
   const interimRef = useRef<string>('')
   const keepaliveIntervalRef = useRef<NodeJS.Timeout | null>(null)
@@ -147,11 +173,51 @@ export function useDeepgramSTT(
   // Cleanup on unmount
   useEffect(() => {
     return () => {
+      wantConnectedRef.current = false
+      if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current)
       if (wsRef.current) {
         wsRef.current.close()
         wsRef.current = null
       }
     }
+  }, [])
+
+  const bufferAudio = useCallback((audio: Array<ArrayBuffer>) => {
+    const buffered = bufferedAudioRef.current
+    buffered.push(...audio)
+    let size = buffered.reduce((sum, chunk) => sum + chunk.byteLength, 0)
+    while (size > MAX_BUFFERED_BYTES) {
+      size -= buffered.shift()?.byteLength ?? 0
+    }
+  }, [])
+
+  // The connection dropped without us closing it: keep the text recognized so
+  // far and reconnect. Audio is buffered until then (see sendAudio).
+  const handleConnectionLost = useCallback(() => {
+    wsRef.current = null
+    recentAudioRef.current = []
+    const interim = interimRef.current
+    interimRef.current = ''
+    if (interim) callbacksRef.current.onFinalTranscript?.(interim)
+    setState((prev) => ({
+      ...prev,
+      isConnected: false,
+      isConnecting: false,
+      interimTranscript: '',
+    }))
+
+    if (!wantConnectedRef.current || reconnectTimerRef.current) return
+    const delay = Math.min(
+      RECONNECT_DELAY_MS * 2 ** reconnectAttemptsRef.current,
+      RECONNECT_MAX_DELAY_MS,
+    )
+    reconnectAttemptsRef.current++
+    console.warn(`[Deepgram] Connection lost - reconnecting in ${delay}ms`)
+    reconnectTimerRef.current = setTimeout(() => {
+      reconnectTimerRef.current = null
+      // A failure ends up here again through the socket's close event
+      connectRef.current?.().catch(() => {})
+    }, delay)
   }, [])
 
   // Handle incoming Deepgram messages
@@ -271,10 +337,14 @@ export function useDeepgramSTT(
   // Connect to Deepgram
   const connect = useCallback(async () => {
     // Don't connect if already connected or connecting
-    if (wsRef.current?.readyState === WebSocket.OPEN) {
+    if (
+      wsRef.current?.readyState === WebSocket.OPEN ||
+      wsRef.current?.readyState === WebSocket.CONNECTING
+    ) {
       console.log('[Deepgram] Already connected')
       return
     }
+    wantConnectedRef.current = true
 
     // Fetch API key from server if not provided
     let key = apiKey || apiKeyRef.current
@@ -331,9 +401,24 @@ export function useDeepgramSTT(
         // Create WebSocket with token protocol for browser authentication
         // This is Deepgram's recommended way for browser clients
         const ws = new WebSocket(wsUrl, ['token', key])
+        let idleKeepalive: NodeJS.Timeout | undefined
 
         ws.onopen = () => {
           console.log('[Deepgram] WebSocket connected!')
+          // Send what was said while disconnected
+          lastAudioAtRef.current = Date.now()
+          for (const audio of bufferedAudioRef.current) ws.send(audio)
+          recentAudioRef.current = bufferedAudioRef.current
+          backlogBytesRef.current = ws.bufferedAmount
+          bufferedAudioRef.current = []
+          idleKeepalive = setInterval(() => {
+            if (
+              ws.readyState === WebSocket.OPEN &&
+              Date.now() - lastAudioAtRef.current >= IDLE_KEEPALIVE_MS
+            ) {
+              ws.send(JSON.stringify({ type: 'KeepAlive' }))
+            }
+          }, IDLE_KEEPALIVE_MS)
           // Reset degraded state on new connection
           emptyTranscriptCountRef.current = 0
           interimRef.current = ''
@@ -347,10 +432,17 @@ export function useDeepgramSTT(
           resolve() // Resolve the promise when connection is established
         }
 
-        ws.onmessage = handleMessage
+        ws.onmessage = (event) => {
+          // Ignore a socket that was replaced after it stalled
+          if (wsRef.current !== ws) return
+          reconnectAttemptsRef.current = 0
+          handleMessage(event)
+        }
 
         ws.onerror = (event) => {
           console.error('[Deepgram] WebSocket error:', event)
+          reject(new Error('Deepgram connection error'))
+          if (wsRef.current !== ws) return
           setState((prev) => ({
             ...prev,
             error: 'Connection error',
@@ -358,16 +450,14 @@ export function useDeepgramSTT(
             isConnected: false,
           }))
           callbacksRef.current.onError?.(new Error('Deepgram connection error'))
-          reject(new Error('Deepgram connection error'))
         }
 
         ws.onclose = (event) => {
           console.log('[Deepgram] WebSocket closed:', event.code, event.reason)
-          setState((prev) => ({
-            ...prev,
-            isConnected: false,
-            isConnecting: false,
-          }))
+          clearInterval(idleKeepalive)
+          // Closed by us (disconnect) or already replaced
+          if (wsRef.current !== ws) return
+          handleConnectionLost()
         }
 
         wsRef.current = ws
@@ -384,10 +474,20 @@ export function useDeepgramSTT(
         reject(err)
       }
     })
-  }, [apiKey, model, language, handleMessage])
+  }, [apiKey, model, language, handleMessage, handleConnectionLost])
+  connectRef.current = connect
 
   // Disconnect from Deepgram
   const disconnect = useCallback(() => {
+    wantConnectedRef.current = false
+    if (reconnectTimerRef.current) {
+      clearTimeout(reconnectTimerRef.current)
+      reconnectTimerRef.current = null
+    }
+    reconnectAttemptsRef.current = 0
+    bufferedAudioRef.current = []
+    recentAudioRef.current = []
+
     if (wsRef.current) {
       console.log('[Deepgram] Disconnecting...')
       if (wsRef.current.readyState === WebSocket.OPEN) {
@@ -416,6 +516,19 @@ export function useDeepgramSTT(
 
   // Close gracefully, waiting for the results of audio already sent
   const finish = useCallback(async () => {
+    // Reconnecting right now: give it a moment, so the buffered audio is
+    // transcribed too
+    const deadline = Date.now() + FINISH_TIMEOUT_MS
+    while (
+      wantConnectedRef.current &&
+      wsRef.current?.readyState !== WebSocket.OPEN &&
+      Date.now() < deadline
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, 100))
+    }
+
+    // The close that follows is expected
+    wantConnectedRef.current = false
     const ws = wsRef.current
     if (ws?.readyState === WebSocket.OPEN) {
       await new Promise<void>((resolve) => {
@@ -439,22 +552,48 @@ export function useDeepgramSTT(
   }, [disconnect])
 
   // Send audio data to Deepgram
-  const sendAudio = useCallback((audioData: ArrayBuffer) => {
-    if (wsRef.current?.readyState === WebSocket.OPEN) {
-      wsRef.current.send(audioData)
-    } else {
-      // Only log once per second to avoid spam
-      const now = Date.now()
-      if (!sendAudio.lastWarnTime || now - sendAudio.lastWarnTime > 1000) {
-        console.warn(
-          '[Deepgram] Cannot send audio - WebSocket state:',
-          wsRef.current?.readyState,
-          '(0=CONNECTING, 1=OPEN, 2=CLOSING, 3=CLOSED)',
-        )
-        sendAudio.lastWarnTime = now
+  const sendAudio = useCallback(
+    (audioData: ArrayBuffer) => {
+      const ws = wsRef.current
+      if (ws?.readyState === WebSocket.OPEN) {
+        ws.send(audioData)
+        lastAudioAtRef.current = Date.now()
+
+        const recent = recentAudioRef.current
+        recent.push(audioData)
+        let size = recent.reduce((sum, chunk) => sum + chunk.byteLength, 0)
+        while (
+          recent.length > 1 &&
+          size - recent[0].byteLength >= ws.bufferedAmount
+        ) {
+          size -= recent.shift()?.byteLength ?? 0
+        }
+
+        if (ws.bufferedAmount <= audioData.byteLength)
+          backlogBytesRef.current = 0
+        if (ws.bufferedAmount > STALLED_BYTES + backlogBytesRef.current) {
+          console.warn('[Deepgram] Connection stalled')
+          bufferAudio(recent)
+          handleConnectionLost()
+          ws.close()
+        }
+      } else if (wantConnectedRef.current) {
+        bufferAudio([audioData])
+      } else {
+        // Only log once per second to avoid spam
+        const now = Date.now()
+        if (!sendAudio.lastWarnTime || now - sendAudio.lastWarnTime > 1000) {
+          console.warn(
+            '[Deepgram] Cannot send audio - WebSocket state:',
+            ws?.readyState,
+            '(0=CONNECTING, 1=OPEN, 2=CLOSING, 3=CLOSED)',
+          )
+          sendAudio.lastWarnTime = now
+        }
       }
-    }
-  }, []) as { (audioData: ArrayBuffer): void; lastWarnTime?: number }
+    },
+    [bufferAudio, handleConnectionLost],
+  ) as { (audioData: ArrayBuffer): void; lastWarnTime?: number }
 
   // Clear transcripts
   const clearTranscripts = useCallback(() => {

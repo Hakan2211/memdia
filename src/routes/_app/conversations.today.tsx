@@ -133,6 +133,11 @@ function TodayReflection() {
   const lastSentTimeRef = useRef<number>(0)
   // For transcript accumulation (replaces useSpeechDetection internal state)
   const pendingTranscriptRef = useRef<string>('')
+  // Messages the server hasn't confirmed as saved. Whatever is left is saved
+  // when the session ends.
+  const unsavedMessagesRef = useRef<
+    Array<{ id: string; text: string; saidAt: number }>
+  >([])
   // For audio chunk accumulation
   const audioChunksRef = useRef<Array<Int16Array>>([])
   // Recovery timeout ref
@@ -252,10 +257,10 @@ function TodayReflection() {
       }
       const held = heldReplyRef.current
       heldReplyRef.current = []
-      // Already transcribed but not sent yet: answer that instead of playing
-      // the outdated reply
+      // Already transcribed but not sent yet (e.g. the connection dropped before
+      // Deepgram reported the end): answer that instead of an outdated reply
       const transcript = pendingTranscriptRef.current.trim()
-      if (held.length > 0 && transcript) {
+      if (transcript && !isAISpeakingRef.current) {
         pendingTranscriptRef.current = ''
         setLiveTranscript('')
         handleUserSpeechEnd(transcript)
@@ -308,8 +313,9 @@ function TodayReflection() {
       // Fallback handled by recovery timeout
     },
     onPCMData: (pcmData: ArrayBuffer) => {
-      // Send audio to Deepgram for transcription
-      if (sttState.isConnected && useVoiceInput) {
+      // Send audio to Deepgram for transcription (kept and sent later if the
+      // connection is down right now)
+      if (useVoiceInput) {
         if (isAISpeakingRef.current) {
           prerollRef.current.push(pcmData)
           if (prerollRef.current.length > PREROLL_CHUNKS) {
@@ -466,8 +472,8 @@ function TodayReflection() {
     // IMPORTANT: Must wait for Deepgram to be fully connected before starting recorder
     // Otherwise the recorder sends audio to an old/closing WebSocket reference
     console.log('[Recovery] Reconnecting Deepgram (waiting for connection)...')
-    await sttActions.connect()
-    console.log('[Recovery] Deepgram connected!')
+    // If this fails it keeps retrying; recording must start again either way
+    await sttActions.connect().catch(console.error)
 
     console.log('[Recovery] Restarting audio recorder...')
     await recorderActions.startRecording()
@@ -532,7 +538,11 @@ function TodayReflection() {
   // the session is a ReflectionSession (detected server-side)
   const [conversationStreamState, conversationStreamActions] =
     useConversationStream({
-      onStart: () => {},
+      onStart: (userTurnId) => {
+        unsavedMessagesRef.current = unsavedMessagesRef.current.filter(
+          (message) => message.id !== userTurnId,
+        )
+      },
       onText: () => {},
       onAudio: (audioBase64, audioUrl, contentType) => {
         if (USE_SSE_STREAMING && audioBase64) {
@@ -602,6 +612,31 @@ function TodayReflection() {
       }
     },
   })
+
+  // Keep the phone's screen on: when it locks, the microphone stops
+  useEffect(() => {
+    if (sessionState !== 'recording' || !('wakeLock' in navigator)) return
+    let active = true
+    let lock: WakeLockSentinel | null = null
+    const acquire = async () => {
+      if (document.visibilityState !== 'visible') return
+      try {
+        const newLock = await navigator.wakeLock.request('screen')
+        if (active) lock = newLock
+        else newLock.release()
+      } catch (error) {
+        console.warn('[WakeLock] Not available:', error)
+      }
+    }
+    acquire()
+    // The browser releases it whenever the page is hidden
+    document.addEventListener('visibilitychange', acquire)
+    return () => {
+      active = false
+      document.removeEventListener('visibilitychange', acquire)
+      lock?.release()
+    }
+  }, [sessionState])
 
   // Check audio support
   const { isSupported, missingFeatures } = useAudioSupport()
@@ -719,6 +754,7 @@ function TodayReflection() {
     },
     onError: (error) => {
       console.error('Failed to start reflection:', error)
+      sttActions.disconnect()
       toast.error('Failed to start conversation', {
         description:
           error instanceof Error ? error.message : 'Please try again.',
@@ -730,6 +766,9 @@ function TodayReflection() {
 
   // End session mutation
   const endMutation = useMutation({
+    // Losing the connection for a moment must not cost the last words
+    retry: 3,
+    networkMode: 'always',
     mutationFn: async (sessionId: string) => {
       // Collect what the user said since their last sent message: let
       // Deepgram finish transcribing it before the connection closes
@@ -740,18 +779,32 @@ function TodayReflection() {
           (pendingTranscriptRef.current ? ' ' : '') + leftover
       }
 
+      const finalText = pendingTranscriptRef.current.trim()
+      pendingTranscriptRef.current = ''
+      if (finalText) {
+        unsavedMessagesRef.current.push({
+          id: crypto.randomUUID(),
+          text: finalText,
+          saidAt: Date.now(),
+        })
+      }
+
       // Save duration atomically with status change to prevent data loss
       return endReflectionFn({
         data: {
           sessionId,
           totalUserSpeakingTime:
             elapsedTimeRef.current > 0 ? elapsedTimeRef.current : elapsedTime,
-          finalUserText: pendingTranscriptRef.current.trim() || undefined,
+          unsavedMessages: unsavedMessagesRef.current.map((message) => ({
+            id: message.id,
+            text: message.text,
+            ageMs: Date.now() - message.saidAt,
+          })),
         },
       })
     },
     onSuccess: (updatedSession) => {
-      pendingTranscriptRef.current = ''
+      unsavedMessagesRef.current = []
       recorderActions.stopRecording()
       sttActions.disconnect()
       vadActions.pause()
@@ -1050,7 +1103,13 @@ function TodayReflection() {
       dropHeldReply()
 
       if (USE_SSE_STREAMING) {
-        conversationStreamActions.sendMessage(session.id, trimmedTranscript)
+        const id = crypto.randomUUID()
+        unsavedMessagesRef.current.push({
+          id,
+          text: trimmedTranscript,
+          saidAt: now,
+        })
+        conversationStreamActions.sendMessage(session.id, trimmedTranscript, id)
       }
     }
   }
@@ -1090,6 +1149,7 @@ function TodayReflection() {
       recorderActions.stopRecording()
       sttActions.disconnect()
       pendingTranscriptRef.current = ''
+      unsavedMessagesRef.current = []
       vadActions.pause()
       audioActions.stop()
       streamingAudioActions.stop()

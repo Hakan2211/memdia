@@ -9,6 +9,7 @@ import { format } from 'date-fns'
 import { prisma } from '../db'
 import { REFLECTION_CONFIG } from '../types/voice-session'
 import { resolveVoice } from '../lib/voices'
+import { buildMissingUserTurns } from '../lib/transcript'
 import { authMiddleware } from './middleware'
 import { checkSubscription } from './services/subscription.service'
 import { buildReflectionContextBrief } from './reflection-context.internal'
@@ -41,8 +42,10 @@ const sessionIdSchema = z.object({ sessionId: z.string() })
 const endSessionSchema = z.object({
   sessionId: z.string(),
   totalUserSpeakingTime: z.number().optional(),
-  // What the user said after their last sent message
-  finalUserText: z.string().optional(),
+  // What the user said that the browser doesn't know to be saved
+  unsavedMessages: z
+    .array(z.object({ id: z.string(), text: z.string(), ageMs: z.number() }))
+    .optional(),
 })
 const dateSchema = z.object({ date: z.string() })
 const monthSchema = z.object({ year: z.number(), month: z.number() })
@@ -81,7 +84,7 @@ export const getTodayReflectionFn = createServerFn({ method: 'GET' })
       },
       include: {
         turns: {
-          orderBy: { order: 'asc' },
+          orderBy: [{ order: 'asc' }, { createdAt: 'asc' }],
         },
       },
     })
@@ -106,7 +109,7 @@ export const getReflectionByIdFn = createServerFn({ method: 'GET' })
       },
       include: {
         turns: {
-          orderBy: { order: 'asc' },
+          orderBy: [{ order: 'asc' }, { createdAt: 'asc' }],
         },
       },
     })
@@ -137,7 +140,7 @@ export const getReflectionByDateFn = createServerFn({ method: 'GET' })
       },
       include: {
         turns: {
-          orderBy: { order: 'asc' },
+          orderBy: [{ order: 'asc' }, { createdAt: 'asc' }],
         },
       },
     })
@@ -304,7 +307,7 @@ export const endReflectionFn = createServerFn({ method: 'POST' })
         id: data.sessionId,
         userId: context.user.id,
       },
-      include: { turns: { orderBy: { order: 'desc' }, take: 1 } },
+      include: { turns: true },
     })
 
     if (!session) {
@@ -315,26 +318,12 @@ export const endReflectionFn = createServerFn({ method: 'POST' })
       throw new Error('Reflection is already completed')
     }
 
-    // Save the user's last words as a turn. Skipped if the session was already
-    // ended, so a retried request doesn't add them twice.
-    const finalUserText = data.finalUserText?.trim()
-    const lastTurn = session.turns.at(0)
-    const finalTurn =
-      finalUserText && session.status !== 'processing'
-        ? {
-            speaker: 'user',
-            text: finalUserText,
-            startTime: lastTurn
-              ? lastTurn.startTime + lastTurn.duration + 0.5
-              : 0,
-            duration: Math.ceil(finalUserText.split(' ').length / 2.5),
-            // After an unanswered user turn, leave a slot for the AI reply
-            // that may still be streaming (see api/stream/conversation.ts)
-            order: lastTurn
-              ? lastTurn.order + (lastTurn.speaker === 'user' ? 2 : 1)
-              : 0,
-          }
-        : null
+    // Add what the user said that isn't saved yet. Matched by id, so a retried
+    // request doesn't add it twice.
+    const missingTurns = buildMissingUserTurns(
+      session.turns,
+      data.unsavedMessages ?? [],
+    )
 
     // Update session to processing status with duration atomically
     const updated = await prisma.reflectionSession.update({
@@ -346,7 +335,7 @@ export const endReflectionFn = createServerFn({ method: 'POST' })
         ...(data.totalUserSpeakingTime !== undefined && {
           totalUserSpeakingTime: data.totalUserSpeakingTime,
         }),
-        ...(finalTurn && { turns: { create: finalTurn } }),
+        ...(missingTurns.length > 0 && { turns: { create: missingTurns } }),
       },
     })
 

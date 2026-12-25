@@ -42,8 +42,15 @@ export interface ConversationStreamEvents {
 export interface UseConversationStreamOptions extends ConversationStreamEvents {}
 
 export interface ConversationStreamActions {
-  /** Send a message and stream the response */
-  sendMessage: (sessionId: string, userMessage: string) => Promise<void>
+  /**
+   * Send a message and stream the response. The message is saved under
+   * `userTurnId`; onStart confirms that it was.
+   */
+  sendMessage: (
+    sessionId: string,
+    userMessage: string,
+    userTurnId?: string,
+  ) => Promise<void>
   /** Cancel the current stream */
   cancel: () => void
   /** Clear error state */
@@ -72,7 +79,7 @@ export function useConversationStream(
 
   // Send message and stream response
   const sendMessage = useCallback(
-    async (sessionId: string, userMessage: string) => {
+    async (sessionId: string, userMessage: string, userTurnId?: string) => {
       // Deduplication: prevent sending the same message twice in quick succession
       const messageKey = `${sessionId}:${userMessage}`
       if (isSendingRef.current && lastMessageRef.current === messageKey) {
@@ -115,7 +122,7 @@ export function useConversationStream(
           headers: {
             'Content-Type': 'application/json',
           },
-          body: JSON.stringify({ sessionId, userMessage }),
+          body: JSON.stringify({ sessionId, userMessage, userTurnId }),
           signal: abortControllerRef.current.signal,
         })
 
@@ -251,7 +258,10 @@ export function useConversationStream(
         }))
         onError?.(errorMessage)
       } finally {
-        abortControllerRef.current = null
+        // Only if no newer request has replaced this one
+        if (thisGeneration === currentGenerationRef.current) {
+          abortControllerRef.current = null
+        }
         // Reset deduplication guard after a short delay to allow for legitimate retries
         setTimeout(() => {
           isSendingRef.current = false

@@ -229,7 +229,7 @@ async function backfillUnlocked(
     },
     orderBy: { date: 'desc' },
     take: RECENT_NOTES,
-    include: { turns: { orderBy: { order: 'asc' } } },
+    include: { turns: { orderBy: [{ order: 'asc' }, { createdAt: 'asc' }] } },
   })
   for (const s of recent) {
     const transcript = transcriptOf(s.turns)
@@ -312,7 +312,9 @@ export function updateMemoryAfterSession(
     const [session, memory, language] = await Promise.all([
       prisma.reflectionSession.findFirst({
         where: { id: sessionId, userId },
-        include: { turns: { orderBy: { order: 'asc' } } },
+        include: {
+          turns: { orderBy: [{ order: 'asc' }, { createdAt: 'asc' }] },
+        },
       }),
       prisma.userMemory.findUnique({ where: { userId } }),
       getUserLanguage(userId),

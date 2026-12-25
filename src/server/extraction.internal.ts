@@ -192,7 +192,7 @@ export async function extractInsightsFromSession(
       where: { id: sessionId },
       include: {
         turns: {
-          orderBy: { order: 'asc' },
+          orderBy: [{ order: 'asc' }, { createdAt: 'asc' }],
         },
       },
     }),

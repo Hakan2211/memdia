@@ -417,7 +417,7 @@ export const processReflectionFn = createServerFn({ method: 'POST' })
       },
       include: {
         turns: {
-          orderBy: { order: 'asc' },
+          orderBy: [{ order: 'asc' }, { createdAt: 'asc' }],
         },
       },
     })

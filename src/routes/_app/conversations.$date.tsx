@@ -16,9 +16,13 @@ import {
 } from '../../server/reflection.fn'
 import { processReflectionFn } from '../../server/reflection-conversation.fn'
 import { getSessionInsightsFn } from '../../server/extraction.fn'
+import { getTurnStartTimes } from '../../lib/transcript'
 import { MoodBadge } from '../../components/insights/mood-badge'
 import { TopicList } from '../../components/insights/topic-pill'
-import type { ReflectionTurn } from '../../types/voice-session'
+import type {
+  ReflectionSession,
+  ReflectionTurn,
+} from '../../types/voice-session'
 import type { Mood } from '../../types/insights'
 
 export const Route = createFileRoute('/_app/conversations/$date')({
@@ -279,7 +283,7 @@ function ReflectionByDate() {
       {session.turns && session.turns.length > 0 && (
         <div>
           <h2 className="text-lg font-semibold mb-3">Transcript</h2>
-          <TranscriptView turns={session.turns} />
+          <TranscriptView turns={session.turns} session={session} />
         </div>
       )}
 
@@ -336,10 +340,17 @@ function SessionStatusBadge({ status }: { status: string }) {
   )
 }
 
-function TranscriptView({ turns }: { turns: Array<ReflectionTurn> }) {
+function TranscriptView({
+  turns,
+  session,
+}: {
+  turns: Array<ReflectionTurn>
+  session: ReflectionSession
+}) {
+  const startTimes = getTurnStartTimes(turns, session)
   return (
     <div className="space-y-4">
-      {turns.map((turn) => (
+      {turns.map((turn, i) => (
         <div
           key={turn.id}
           className={`flex ${turn.speaker === 'user' ? 'justify-end' : 'justify-start'}`}
@@ -351,8 +362,8 @@ function TranscriptView({ turns }: { turns: Array<ReflectionTurn> }) {
           >
             <p className="text-sm">{turn.text}</p>
             <p className="text-xs opacity-70 mt-1">
-              {Math.floor(turn.startTime / 60)}:
-              {String(Math.floor(turn.startTime % 60)).padStart(2, '0')}
+              {Math.floor(startTimes[i] / 60)}:
+              {String(Math.floor(startTimes[i] % 60)).padStart(2, '0')}
             </p>
           </div>
         </div>

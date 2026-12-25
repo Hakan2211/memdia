@@ -67,14 +67,18 @@ export const Route = createFileRoute('/api/stream/conversation')({
         }
 
         // Parse request body
-        let body: { sessionId: string; userMessage: string }
+        let body: {
+          sessionId: string
+          userMessage: string
+          userTurnId?: string
+        }
         try {
           body = await request.json()
         } catch {
           return new Response('Invalid JSON body', { status: 400 })
         }
 
-        const { sessionId, userMessage } = body
+        const { sessionId, userMessage, userTurnId } = body
 
         if (!sessionId || !userMessage) {
           return new Response('Missing sessionId or userMessage', {
@@ -92,7 +96,7 @@ export const Route = createFileRoute('/api/stream/conversation')({
           },
           include: {
             turns: {
-              orderBy: { order: 'asc' },
+              orderBy: [{ order: 'asc' }, { createdAt: 'asc' }],
             },
           },
         })
@@ -164,6 +168,8 @@ export const Route = createFileRoute('/api/stream/conversation')({
 
         const userTurn = await prisma.reflectionTurn.create({
           data: {
+            // Chosen by the browser, so it can tell whether this was saved
+            ...(typeof userTurnId === 'string' && { id: userTurnId }),
             sessionId: activeSession.id,
             speaker: 'user',
             text: userMessage,
